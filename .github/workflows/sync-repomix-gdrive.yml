@@ -1,0 +1,106 @@
+name: Sync Repomix to Google Drive
+
+on:
+  schedule:
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: 'Dépôt spécifique (ex: k3s-nixos-cluster) ou "all"'
+        required: false
+        default: 'all'
+  repository_dispatch:
+    types: [repomix-sync]
+
+concurrency:
+  group: repomix-gdrive-sync
+  cancel-in-progress: false
+
+jobs:
+  pack-and-sync:
+    runs-on: ubuntu-latest
+    env:
+      OWNER: jerome-gabarre
+      GH_READ_PAT: ${{ secrets.GH_READ_PAT }}
+
+    steps:
+      - name: Installer Repomix (global, 1 seule fois)
+        run: npm install -g repomix@latest
+
+      - name: Générer les exports Repomix optimisés
+        run: |
+          set -euo pipefail
+          OUT_DIR="$PWD/_repomix_out"
+          WORK_DIR="$PWD/_clones"
+          mkdir -p "$OUT_DIR" "$WORK_DIR"
+
+          TARGET="${{ github.event.client_payload.repo || inputs.target_repo || 'all' }}"
+
+          declare -A REPO_IGNORES=(
+            ["nixos-universal-oem"]="flake.lock"
+            ["k3s-nixos-cluster"]="k8s/system/flux-system/gotk-components.yaml,**/secret-sops.yaml,secrets.yaml,flake.lock"
+            ["Google-Drive-Admin"]="Tutorials/**"
+            ["android-nix-factory"]="flake.lock"
+          )
+
+          for REPO in "${!REPO_IGNORES[@]}"; do
+            if [ "$TARGET" != "all" ] && [ "$TARGET" != "$REPO" ]; then
+              continue
+            fi
+
+            echo "=== Traitement : $OWNER/$REPO ==="
+            if [ -n "${GH_READ_PAT:-}" ]; then
+              CLONE_URL="https://x-access-token:${GH_READ_PAT}@github.com/${OWNER}/${REPO}.git"
+            else
+              CLONE_URL="https://github.com/${OWNER}/${REPO}.git"
+            fi
+
+            git clone --depth 1 --single-branch "$CLONE_URL" "$WORK_DIR/$REPO"
+
+            repomix "$WORK_DIR/$REPO" \
+              --style xml \
+              --output "$OUT_DIR/repomix-output-${OWNER}-${REPO}.xml" \
+              --output-show-line-numbers \
+              --no-security-check \
+              --ignore "${REPO_IGNORES[$REPO]}"
+
+            rm -rf "$WORK_DIR/$REPO"
+          done
+
+          ls -lh "$OUT_DIR"
+
+      - name: Installer rclone (binaire statique officiel)
+        run: |
+          if ! command -v rclone >/dev/null 2>&1; then
+            RCLONE_TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/rclone/rclone/releases/latest | sed 's#.*/##')
+            curl -fsSL "https://github.com/rclone/rclone/releases/download/${RCLONE_TAG}/rclone-${RCLONE_TAG}-linux-amd64.zip" -o rclone.zip \
+              || curl -fsSL "https://github.com/rclone/rclone/releases/download/v1.68.2/rclone-v1.68.2-linux-amd64.zip" -o rclone.zip
+            unzip -q rclone.zip
+            sudo cp rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+            sudo chmod 755 /usr/local/bin/rclone
+            rm -rf rclone.zip rclone-*-linux-amd64
+          fi
+
+      - name: Configurer rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          mkdir -p ~/.config/rclone
+          printf "%s\n" "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          printf "\nroot_folder_id = %s\n" "$GDRIVE_FOLDER_ID" >> ~/.config/rclone/rclone.conf
+
+      - name: Pousser vers Google Drive (mise à jour en place / conservation des File IDs)
+        run: |
+          rclone copy ./_repomix_out gdrive:repomix \
+            --checksum \
+            --no-update-modtime \
+            --fast-list \
+            --drive-pacer-min-sleep 50ms \
+            --drive-pacer-burst 100 \
+            --tpslimit 10 \
+            --tpslimit-burst 10 \
+            --transfers 4 \
+            --checkers 8 \
+            --stats-one-line \
+            -v
