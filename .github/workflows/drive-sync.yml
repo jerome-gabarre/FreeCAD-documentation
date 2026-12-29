@@ -171,6 +171,7 @@ jobs:
           rclone sync ./ gdrive: \
             --exclude ".git/**" \
             --exclude ".github/**" \
+            --exclude "repomix/**" \
             --checksum \
             --no-update-modtime \
             --fast-list \
