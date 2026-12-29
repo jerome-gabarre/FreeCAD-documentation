@@ -21,13 +21,12 @@ jobs:
     runs-on: ubuntu-latest
     env:
       OWNER: jerome-gabarre
-      GH_READ_PAT: ${{ secrets.GH_READ_PAT }}
 
     steps:
-      - name: Installer Repomix (global, 1 seule fois)
+      - name: Installer Repomix
         run: npm install -g repomix@latest
 
-      - name: Générer les exports Repomix optimisés
+      - name: Générer les exports Repomix
         run: |
           set -euo pipefail
           OUT_DIR="$PWD/_repomix_out"
@@ -49,13 +48,7 @@ jobs:
             fi
 
             echo "=== Traitement : $OWNER/$REPO ==="
-            if [ -n "${GH_READ_PAT:-}" ]; then
-              CLONE_URL="https://x-access-token:${GH_READ_PAT}@github.com/${OWNER}/${REPO}.git"
-            else
-              CLONE_URL="https://github.com/${OWNER}/${REPO}.git"
-            fi
-
-            git clone --depth 1 --single-branch "$CLONE_URL" "$WORK_DIR/$REPO"
+            git clone --depth 1 --single-branch "https://github.com/${OWNER}/${REPO}.git" "$WORK_DIR/$REPO"
 
             repomix "$WORK_DIR/$REPO" \
               --style xml \
@@ -69,7 +62,7 @@ jobs:
 
           ls -lh "$OUT_DIR"
 
-      - name: Installer rclone (binaire statique officiel)
+      - name: Installer rclone
         run: |
           if ! command -v rclone >/dev/null 2>&1; then
             RCLONE_TAG=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/rclone/rclone/releases/latest | sed 's#.*/##')
@@ -90,7 +83,7 @@ jobs:
           printf "%s\n" "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
           printf "\nroot_folder_id = %s\n" "$GDRIVE_FOLDER_ID" >> ~/.config/rclone/rclone.conf
 
-      - name: Pousser vers Google Drive (mise à jour en place / conservation des File IDs)
+      - name: Pousser vers Google Drive (conservation des File IDs)
         run: |
           rclone copy ./_repomix_out gdrive:repomix \
             --checksum \
