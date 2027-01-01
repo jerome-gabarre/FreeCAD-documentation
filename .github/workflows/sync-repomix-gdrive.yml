@@ -21,19 +21,94 @@ jobs:
     runs-on: ubuntu-latest
     env:
       OWNER: jerome-gabarre
+      # Garde-fou budget tokens (par dépôt)
+      MAX_TOKENS: 200000
+      HARD_MAX_TOKENS: 400000
+      FAIL_ON_OVER_BUDGET: 'false'
+      # Paramètres d'extraction des logs CI en échec
+      FAILED_RUNS_LIMIT: 3
+      FAILED_LOG_MAX_LINES: 120
+      FAILED_LOG_LITE_LINES: 40
+      FAILED_LOG_MAX_LINE_LEN: 300
 
     steps:
       - name: Installer Repomix
         run: npm install -g repomix@latest
 
-      - name: Générer les exports Repomix
+      - name: Générer les exports Repomix (métadonnées, logs filtrés et garde-fou tokens)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           OUT_DIR="$PWD/_repomix_out"
           WORK_DIR="$PWD/_clones"
+          SANITIZER="$WORK_DIR/sanitize_ci_log.py"
           mkdir -p "$OUT_DIR" "$WORK_DIR"
 
+          # Filtre Python pour nettoyer, masquer et tronquer les logs CI en échec
+          cat <<'PYEOF' > "$SANITIZER"
+          import re
+          import sys
+
+          max_lines = int(sys.argv[1])
+          max_len = int(sys.argv[2])
+
+          raw = sys.stdin.read()
+
+          # 1. Suppression des codes couleur / séquences ANSI
+          raw = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]', '', raw)
+
+          # 2. Masquage des blocs de clés privées multilignes
+          raw = re.sub(
+              r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----',
+              '[REDACTED_PRIVATE_KEY]',
+              raw,
+          )
+
+          # 3. Masquage des jetons, clés et identifiants courants
+          patterns = [
+              (r'AGE-SECRET-KEY-[A-Z0-9]+', '[REDACTED_AGE_KEY]'),
+              (r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b', '[REDACTED_GH_TOKEN]'),
+              (r'\bgithub_pat_[A-Za-z0-9_]{20,}\b', '[REDACTED_GH_PAT]'),
+              (r'\bAKIA[0-9A-Z]{16}\b', '[REDACTED_AWS_KEY]'),
+              (r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b', '[REDACTED_JWT]'),
+              (r'(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+', r'\1[REDACTED]'),
+              (r'(?i)(https?://)([^/\s:@]+):([^/\s@]+)@', r'\1[REDACTED]:[REDACTED]@'),
+              (r'(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CLIENT_SECRET|RCLONE_CONF)[A-Z0-9_]*)\s*([:=])\s*["\']?[^\s"\']{6,}["\']?', r'\1\2[REDACTED]'),
+          ]
+          for regex, repl in patterns:
+              raw = re.sub(regex, repl, raw)
+
+          # 4. Troncature verticale (queue du log) et horizontale (anti-lignes minifiées)
+          lines = [line.rstrip() for line in raw.splitlines() if line.strip()]
+          tail_lines = lines[-max_lines:] if len(lines) > max_lines else lines
+          if len(lines) > max_lines:
+              print(f"... [{len(lines) - max_lines} lignes précédentes tronquées] ...")
+          for line in tail_lines:
+              if len(line) > max_len:
+                  print(line[:max_len] + " ...[ligne tronquée]")
+              else:
+                  print(line)
+          PYEOF
+
+          # Extraction du nombre de tokens depuis la sortie Repomix (fallback bytes/4)
+          extract_tokens() {
+            local log_file="$1"
+            local xml_file="$2"
+            local parsed
+            parsed=$(grep -oE 'Total Tokens:[[:space:]]*[0-9,]+' "$log_file" | tail -n 1 | tr -dc '0-9' || true)
+            if [[ -n "$parsed" ]]; then
+              echo "${parsed}:exact"
+            else
+              local bytes
+              bytes=$(wc -c < "$xml_file")
+              echo "$((bytes / 4)):est."
+            fi
+          }
+
           TARGET="${{ github.event.client_payload.repo || inputs.target_repo || 'all' }}"
+          BUDGET_BREACH=0
 
           declare -A REPO_IGNORES=(
             ["nixos-universal-oem"]="flake.lock"
@@ -42,25 +117,184 @@ jobs:
             ["android-nix-factory"]="flake.lock"
           )
 
+          {
+            echo "## Rapport Repomix & Budget Tokens"
+            echo ""
+            echo "| Dépôt | Mode | Taille | Tokens | Workflows \`.github/\` | Runs échec | Statut |"
+            echo "|---|---|---:|---:|---:|---:|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
           for REPO in "${!REPO_IGNORES[@]}"; do
             if [ "$TARGET" != "all" ] && [ "$TARGET" != "$REPO" ]; then
               continue
             fi
 
             echo "=== Traitement : $OWNER/$REPO ==="
-            git clone --depth 1 --single-branch "https://github.com/${OWNER}/${REPO}.git" "$WORK_DIR/$REPO"
+            REPO_DIR="$WORK_DIR/$REPO"
+            META_DIR="$REPO_DIR/_github_context"
+            OUT_FILE="$OUT_DIR/repomix-output-${OWNER}-${REPO}.xml"
+            REPOMIX_LOG="$WORK_DIR/${REPO}-repomix.log"
 
-            repomix "$WORK_DIR/$REPO" \
+            # 1. Clone avec historique récent, branches, tags et sous-modules
+            git clone \
+              --depth 100 \
+              --no-single-branch \
+              --tags \
+              --recurse-submodules \
+              "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.git" \
+              "$REPO_DIR"
+
+            mkdir -p "$META_DIR"
+
+            # 2. Références Git
+            {
+              echo "=== BRANCHES ==="
+              git -C "$REPO_DIR" branch -a -v
+              echo ""
+              echo "=== TAGS ==="
+              git -C "$REPO_DIR" tag -l -n9 --sort=-creatordate | head -n 50
+            } > "$META_DIR/git-refs.txt"
+
+            # 3. Métadonnées GitHub
+            gh repo view "$OWNER/$REPO" \
+              --json name,description,defaultBranchRef,visibility,isArchived,repositoryTopics,updatedAt \
+              > "$META_DIR/repo-meta.json" || true
+
+            gh workflow list -R "$OWNER/$REPO" --all \
+              --json id,name,path,state \
+              > "$META_DIR/actions-workflows.json" || true
+
+            gh run list -R "$OWNER/$REPO" --limit 25 \
+              --json databaseId,workflowName,displayTitle,status,conclusion,event,headBranch,createdAt,updatedAt,url \
+              > "$META_DIR/actions-runs.json" || true
+
+            gh issue list -R "$OWNER/$REPO" --state all --limit 50 \
+              --json number,title,state,labels,createdAt,updatedAt,body \
+              > "$META_DIR/issues.json" || true
+
+            gh pr list -R "$OWNER/$REPO" --state all --limit 30 \
+              --json number,title,state,headRefName,baseRefName,createdAt,mergedAt,body \
+              > "$META_DIR/pull-requests.json" || true
+
+            gh release list -R "$OWNER/$REPO" --limit 20 \
+              --json tagName,name,isDraft,isLatest,isPrerelease,publishedAt \
+              > "$META_DIR/releases.json" || true
+
+            # 4. Wiki GitHub (optionnel)
+            git clone --depth 1 \
+              "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.wiki.git" \
+              "$META_DIR/wiki" 2>/dev/null && rm -rf "$META_DIR/wiki/.git" || true
+
+            # 5. Extraction tronquée et sécurisée des derniers runs CI en échec
+            FAILED_LOG_FILE="$META_DIR/actions-failed-logs.txt"
+            FAILED_COUNT=0
+            mapfile -t FAILED_RUN_IDS < <(
+              gh run list -R "$OWNER/$REPO" \
+                --status failure \
+                --limit "$FAILED_RUNS_LIMIT" \
+                --json databaseId \
+                --jq '.[].databaseId' 2>/dev/null || true
+            )
+
+            if [ "${#FAILED_RUN_IDS[@]}" -gt 0 ]; then
+              : > "$FAILED_LOG_FILE"
+              for RUN_ID in "${FAILED_RUN_IDS[@]}"; do
+                [ -z "$RUN_ID" ] && continue
+                FAILED_COUNT=$((FAILED_COUNT + 1))
+                {
+                  echo "================================================================================"
+                  gh run view "$RUN_ID" -R "$OWNER/$REPO" \
+                    --json databaseId,workflowName,displayTitle,headBranch,createdAt,url \
+                    --jq '"RUN #" + (.databaseId|tostring) + " | " + .workflowName + " | " + .displayTitle + " | branch=" + .headBranch + " | " + .createdAt + " | " + .url' 2>/dev/null || echo "RUN #$RUN_ID"
+                  echo "--------------------------------------------------------------------------------"
+                  gh run view "$RUN_ID" -R "$OWNER/$REPO" --log-failed 2>/dev/null \
+                    | python3 "$SANITIZER" "$FAILED_LOG_MAX_LINES" "$FAILED_LOG_MAX_LINE_LEN" \
+                    || echo "(log indisponible ou expiré)"
+                  echo ""
+                } >> "$FAILED_LOG_FILE"
+              done
+            fi
+
+            # 6. Passe 1 Repomix (complète)
+            MODE="Complet"
+            repomix "$REPO_DIR" \
               --style xml \
-              --output "$OUT_DIR/repomix-output-${OWNER}-${REPO}.xml" \
+              --output "$OUT_FILE" \
               --output-show-line-numbers \
+              --include-logs \
+              --include-logs-count 50 \
+              --token-count-tree 2000 \
               --no-security-check \
-              --ignore "${REPO_IGNORES[$REPO]}"
+              --ignore "${REPO_IGNORES[$REPO]}" | tee "$REPOMIX_LOG"
 
-            rm -rf "$WORK_DIR/$REPO"
+            IFS=':' read -r TOKEN_COUNT TOKEN_SRC <<< "$(extract_tokens "$REPOMIX_LOG" "$OUT_FILE")"
+
+            # 7. Passe 2 Repomix (allégée) si dépassement de MAX_TOKENS
+            if [ "$TOKEN_COUNT" -gt "$MAX_TOKENS" ]; then
+              echo "::warning title=Budget tokens dépassé ($REPO)::Passe 1 = ${TOKEN_COUNT} tokens (> ${MAX_TOKENS}). Passage en mode allégé."
+              MODE="Allégé"
+
+              # Retrait des corps d'issues et PRs (conservation des titres/statuts/labels)
+              for JFILE in "$META_DIR/issues.json" "$META_DIR/pull-requests.json"; do
+                if [ -s "$JFILE" ]; then
+                  jq 'map(del(.body))' "$JFILE" > "${JFILE}.tmp" && mv "${JFILE}.tmp" "$JFILE"
+                fi
+              done
+
+              # Réduction supplémentaire des logs d'échec
+              if [ -s "$FAILED_LOG_FILE" ]; then
+                tail -n "$((FAILED_LOG_LITE_LINES * FAILED_RUNS_LIMIT))" "$FAILED_LOG_FILE" > "${FAILED_LOG_FILE}.tmp"
+                mv "${FAILED_LOG_FILE}.tmp" "$FAILED_LOG_FILE"
+              fi
+
+              repomix "$REPO_DIR" \
+                --style xml \
+                --output "$OUT_FILE" \
+                --output-show-line-numbers \
+                --include-logs \
+                --include-logs-count 15 \
+                --remove-empty-lines \
+                --token-count-tree 2000 \
+                --no-security-check \
+                --ignore "${REPO_IGNORES[$REPO]}" | tee "$REPOMIX_LOG"
+
+              IFS=':' read -r TOKEN_COUNT TOKEN_SRC <<< "$(extract_tokens "$REPOMIX_LOG" "$OUT_FILE")"
+            fi
+
+            # 8. Contrôle du seuil critique HARD_MAX_TOKENS
+            STATUS="OK"
+            if [ "$TOKEN_COUNT" -gt "$HARD_MAX_TOKENS" ]; then
+              if [ "$FAIL_ON_OVER_BUDGET" = "true" ]; then
+                STATUS="BLOCKED (> ${HARD_MAX_TOKENS})"
+                echo "::error title=Seuil critique dépassé ($REPO)::${TOKEN_COUNT} tokens > ${HARD_MAX_TOKENS}. Export retiré avant push Drive."
+                rm -f "$OUT_FILE"
+                BUDGET_BREACH=1
+              else
+                STATUS="WARN (> ${HARD_MAX_TOKENS})"
+                echo "::warning title=Seuil critique dépassé ($REPO)::${TOKEN_COUNT} tokens > ${HARD_MAX_TOKENS}. Export conservé (FAIL_ON_OVER_BUDGET=false)."
+              fi
+            elif [ "$MODE" = "Allégé" ]; then
+              STATUS="OK (allégé)"
+            fi
+
+            WF_COUNT=0
+            FILE_SIZE="-"
+            if [ -f "$OUT_FILE" ]; then
+              WF_COUNT=$(grep -co 'path="\.github/[^"]*"' "$OUT_FILE" || true)
+              FILE_SIZE=$(du -h "$OUT_FILE" | cut -f1)
+            fi
+
+            echo "| \`$REPO\` | $MODE | $FILE_SIZE | ${TOKEN_COUNT} (${TOKEN_SRC}) | $WF_COUNT | $FAILED_COUNT | $STATUS |" >> "$GITHUB_STEP_SUMMARY"
+
+            rm -rf "$REPO_DIR" "$REPOMIX_LOG"
           done
 
+          rm -f "$SANITIZER"
           ls -lh "$OUT_DIR"
+
+          if [ "$BUDGET_BREACH" -ne 0 ]; then
+            exit 1
+          fi
 
       - name: Installer rclone
         run: |
