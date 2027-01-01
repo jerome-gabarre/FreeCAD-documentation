@@ -12,13 +12,20 @@ on:
   repository_dispatch:
     types: [repomix-sync]
 
+permissions:
+  contents: read
+  actions: read
+  issues: read
+  pull-requests: read
+
 concurrency:
-  group: repomix-gdrive-sync
+  group: repomix-gdrive-sync-${{ github.event.client_payload.repo || inputs.target_repo || 'all' }}
   cancel-in-progress: false
 
 jobs:
   pack-and-sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       OWNER: jerome-gabarre
       # Garde-fou budget tokens (par dépôt)
@@ -54,28 +61,28 @@ jobs:
           max_lines = int(sys.argv[1])
           max_len = int(sys.argv[2])
 
-          raw = sys.stdin.read()
+          raw = sys.stdin.read().replace('\ufeff', '')
 
-          # 1. Suppression des codes couleur / séquences ANSI
-          raw = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]', '', raw)
+          # 1. Codes ANSI bruts (\x1b[...) et notation caret (^[[...)
+          raw = re.sub(r'(?:\x1b|\^\[)\[[0-9;?]*[ -/]*[@-~]', '', raw)
 
-          # 2. Masquage des blocs de clés privées multilignes
+          # 2. Blocs de clés privées multilignes
           raw = re.sub(
               r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----',
               '[REDACTED_PRIVATE_KEY]',
               raw,
           )
 
-          # 3. Masquage des jetons, clés et identifiants courants
+          # 3. Jetons/secrets sur une même ligne uniquement ([ \t]*, min 8 chars, hors backticks)
           patterns = [
               (r'AGE-SECRET-KEY-[A-Z0-9]+', '[REDACTED_AGE_KEY]'),
               (r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b', '[REDACTED_GH_TOKEN]'),
               (r'\bgithub_pat_[A-Za-z0-9_]{20,}\b', '[REDACTED_GH_PAT]'),
               (r'\bAKIA[0-9A-Z]{16}\b', '[REDACTED_AWS_KEY]'),
               (r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b', '[REDACTED_JWT]'),
-              (r'(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+', r'\1[REDACTED]'),
+              (r'(?i)(authorization[ \t]*[:=][ \t]*(?:bearer|basic|token)[ \t]+)\S+', r'\1[REDACTED]'),
               (r'(?i)(https?://)([^/\s:@]+):([^/\s@]+)@', r'\1[REDACTED]:[REDACTED]@'),
-              (r'(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CLIENT_SECRET|RCLONE_CONF)[A-Z0-9_]*)\s*([:=])\s*["\']?[^\s"\']{6,}["\']?', r'\1\2[REDACTED]'),
+              (r'(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CLIENT_SECRET|RCLONE_CONF)[A-Z0-9_]*)[ \t]*([:=])[ \t]*["\']?[^\s"\'`]{8,}["\']?', r'\1\2[REDACTED]'),
           ]
           for regex, repl in patterns:
               raw = re.sub(regex, repl, raw)
@@ -115,12 +122,19 @@ jobs:
             ["k3s-nixos-cluster"]="k8s/system/flux-system/gotk-components.yaml,**/secret-sops.yaml,secrets.yaml,flake.lock"
             ["Google-Drive-Admin"]="Tutorials/**"
             ["android-nix-factory"]="flake.lock"
+            # Décommenter pour inclure le dépôt Hub lui-même (adapter les exclusions si nécessaire) :
+            # ["FreeCAD-documentation"]="docs/**"
           )
+
+          if [ "$TARGET" != "all" ] && [ -z "${REPO_IGNORES[$TARGET]+x}" ]; then
+            echo "::error::Dépôt cible '$TARGET' absent de REPO_IGNORES."
+            exit 1
+          fi
 
           {
             echo "## Rapport Repomix & Budget Tokens"
             echo ""
-            echo "| Dépôt | Mode | Taille | Tokens | Workflows \`.github/\` | Runs échec | Statut |"
+            echo "| Dépôt | Mode | Taille | Tokens | Fichiers \`.github/\` | Échecs CI actifs | Statut |"
             echo "|---|---|---:|---:|---:|---:|---|"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -158,42 +172,55 @@ jobs:
             # 3. Métadonnées GitHub
             gh repo view "$OWNER/$REPO" \
               --json name,description,defaultBranchRef,visibility,isArchived,repositoryTopics,updatedAt \
-              > "$META_DIR/repo-meta.json" || true
+              > "$META_DIR/repo-meta.json" || echo '{}' > "$META_DIR/repo-meta.json"
 
             gh workflow list -R "$OWNER/$REPO" --all \
               --json id,name,path,state \
-              > "$META_DIR/actions-workflows.json" || true
+              > "$META_DIR/actions-workflows.json" || echo '[]' > "$META_DIR/actions-workflows.json"
 
             gh run list -R "$OWNER/$REPO" --limit 25 \
               --json databaseId,workflowName,displayTitle,status,conclusion,event,headBranch,createdAt,updatedAt,url \
-              > "$META_DIR/actions-runs.json" || true
+              > "$META_DIR/actions-runs.json" || echo '[]' > "$META_DIR/actions-runs.json"
 
             gh issue list -R "$OWNER/$REPO" --state all --limit 50 \
               --json number,title,state,labels,createdAt,updatedAt,body \
-              > "$META_DIR/issues.json" || true
+              > "$META_DIR/issues.json" || echo '[]' > "$META_DIR/issues.json"
 
             gh pr list -R "$OWNER/$REPO" --state all --limit 30 \
-              --json number,title,state,headRefName,baseRefName,createdAt,mergedAt,body \
-              > "$META_DIR/pull-requests.json" || true
+              --json number,title,state,author,headRefName,baseRefName,createdAt,mergedAt,body \
+              | jq -c 'map(
+                  if (.headRefName | test("^(renovate|dependabot)/"))
+                     or (.author.is_bot // false)
+                     or ((.author.login // "") | test("^(renovate|dependabot)"))
+                  then del(.body)
+                  elif ((.body // "") | length) > 800
+                  then .body = (.body[:800] + " ...[tronqué]")
+                  else .
+                  end
+                )' > "$META_DIR/pull-requests.json" || echo '[]' > "$META_DIR/pull-requests.json"
 
             gh release list -R "$OWNER/$REPO" --limit 20 \
               --json tagName,name,isDraft,isLatest,isPrerelease,publishedAt \
-              > "$META_DIR/releases.json" || true
+              > "$META_DIR/releases.json" || echo '[]' > "$META_DIR/releases.json"
 
             # 4. Wiki GitHub (optionnel)
             git clone --depth 1 \
               "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.wiki.git" \
               "$META_DIR/wiki" 2>/dev/null && rm -rf "$META_DIR/wiki/.git" || true
 
-            # 5. Extraction tronquée et sécurisée des derniers runs CI en échec
+            # 5. Extraction tronquée et sécurisée uniquement pour les workflows actuellement en échec
             FAILED_LOG_FILE="$META_DIR/actions-failed-logs.txt"
             FAILED_COUNT=0
             mapfile -t FAILED_RUN_IDS < <(
-              gh run list -R "$OWNER/$REPO" \
-                --status failure \
-                --limit "$FAILED_RUNS_LIMIT" \
-                --json databaseId \
-                --jq '.[].databaseId' 2>/dev/null || true
+              jq -r --argjson limit "$FAILED_RUNS_LIMIT" '
+                [ .[] | select(.status == "completed") ]
+                | group_by(.workflowName)
+                | map(sort_by(.createdAt) | last)
+                | map(select(.conclusion == "failure"))
+                | sort_by(.createdAt) | reverse
+                | .[:$limit]
+                | .[].databaseId
+              ' "$META_DIR/actions-runs.json" 2>/dev/null || true
             )
 
             if [ "${#FAILED_RUN_IDS[@]}" -gt 0 ]; then
@@ -237,7 +264,7 @@ jobs:
               # Retrait des corps d'issues et PRs (conservation des titres/statuts/labels)
               for JFILE in "$META_DIR/issues.json" "$META_DIR/pull-requests.json"; do
                 if [ -s "$JFILE" ]; then
-                  jq 'map(del(.body))' "$JFILE" > "${JFILE}.tmp" && mv "${JFILE}.tmp" "$JFILE"
+                  jq -c 'map(del(.body))' "$JFILE" > "${JFILE}.tmp" && mv "${JFILE}.tmp" "$JFILE"
                 fi
               done
 
@@ -280,7 +307,7 @@ jobs:
             WF_COUNT=0
             FILE_SIZE="-"
             if [ -f "$OUT_FILE" ]; then
-              WF_COUNT=$(grep -co 'path="\.github/[^"]*"' "$OUT_FILE" || true)
+              WF_COUNT=$(grep -c 'path="\.github/' "$OUT_FILE" || true)
               FILE_SIZE=$(du -h "$OUT_FILE" | cut -f1)
             fi
 
