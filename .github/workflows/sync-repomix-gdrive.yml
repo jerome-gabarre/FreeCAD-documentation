@@ -162,9 +162,11 @@ jobs:
             META_DIR="$REPO_DIR/_github_context"
             OUT_FILE="$OUT_DIR/repomix-output-${OWNER}-${REPO}.xml"
             REPOMIX_LOG="$WORK_DIR/${REPO}-repomix.log"
+            IS_TARGETED=0
+            [ -n "${REPO_INCLUDES[$REPO]:-}" ] && IS_TARGETED=1
 
             # 1. Clone complet (historique 100 commits) ou sparse-checkout strict sur .github/
-            if [ -n "${REPO_INCLUDES[$REPO]:-}" ]; then
+            if [ "$IS_TARGETED" -eq 1 ]; then
               git clone \
                 --depth 100 \
                 --no-single-branch \
@@ -186,7 +188,7 @@ jobs:
 
             mkdir -p "$META_DIR"
 
-            # 2. Références Git
+            # 2. Références Git (+ historique filtré .github/ pour dépôts ciblés)
             {
               echo "=== BRANCHES ==="
               git -C "$REPO_DIR" branch -a -v
@@ -195,25 +197,30 @@ jobs:
               git -C "$REPO_DIR" tag -l -n9 --sort=-creatordate | head -n 50
             } > "$META_DIR/git-refs.txt"
 
+            if [ "$IS_TARGETED" -eq 1 ]; then
+              git -C "$REPO_DIR" log -n 50 --date=iso --name-status -- .github \
+                > "$META_DIR/git-logs-github.txt" 2>/dev/null || true
+            fi
+
             # 3. Métadonnées GitHub
             gh repo view "$OWNER/$REPO" \
               --json name,description,defaultBranchRef,visibility,isArchived,repositoryTopics,updatedAt \
-              > "$META_DIR/repo-meta.json" || echo '{}' > "$META_DIR/repo-meta.json"
+              > "$META_DIR/repo-meta.json" 2>/dev/null || echo '{}' > "$META_DIR/repo-meta.json"
 
             gh workflow list -R "$OWNER/$REPO" --all \
               --json id,name,path,state \
-              > "$META_DIR/actions-workflows.json" || echo '[]' > "$META_DIR/actions-workflows.json"
+              > "$META_DIR/actions-workflows.json" 2>/dev/null || echo '[]' > "$META_DIR/actions-workflows.json"
 
             gh run list -R "$OWNER/$REPO" --limit 25 \
               --json databaseId,workflowName,displayTitle,status,conclusion,event,headBranch,createdAt,updatedAt,url \
-              > "$META_DIR/actions-runs.json" || echo '[]' > "$META_DIR/actions-runs.json"
+              > "$META_DIR/actions-runs.json" 2>/dev/null || echo '[]' > "$META_DIR/actions-runs.json"
 
             gh issue list -R "$OWNER/$REPO" --state all --limit 50 \
               --json number,title,state,labels,createdAt,updatedAt,body \
-              > "$META_DIR/issues.json" || echo '[]' > "$META_DIR/issues.json"
+              > "$META_DIR/issues.json" 2>/dev/null || echo '[]' > "$META_DIR/issues.json"
 
             gh pr list -R "$OWNER/$REPO" --state all --limit 30 \
-              --json number,title,state,author,headRefName,baseRefName,createdAt,mergedAt,body \
+              --json number,title,state,author,headRefName,baseRefName,createdAt,mergedAt,body 2>/dev/null \
               | jq -c 'map(
                   if (.headRefName | test("^(renovate|dependabot)/"))
                      or (.author.is_bot // false)
@@ -227,10 +234,10 @@ jobs:
 
             gh release list -R "$OWNER/$REPO" --limit 20 \
               --json tagName,name,isDraft,isLatest,isPrerelease,publishedAt \
-              > "$META_DIR/releases.json" || echo '[]' > "$META_DIR/releases.json"
+              > "$META_DIR/releases.json" 2>/dev/null || echo '[]' > "$META_DIR/releases.json"
 
-            # 4. Wiki GitHub (optionnel, ignoré pour les dépôts à extraction ciblée)
-            if [ -z "${REPO_INCLUDES[$REPO]:-}" ]; then
+            # 4. Wiki GitHub (uniquement pour les dépôts complets)
+            if [ "$IS_TARGETED" -eq 0 ]; then
               git clone --depth 1 \
                 "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.wiki.git" \
                 "$META_DIR/wiki" 2>/dev/null && rm -rf "$META_DIR/wiki/.git" || true
@@ -270,26 +277,31 @@ jobs:
               done
             fi
 
-            # Préparation des filtres Repomix (--include / --ignore)
+            # Préparation des filtres Repomix et prévention du maxBuffer git log sur dépôts ciblés
             REPOMIX_FILTER_ARGS=()
-            if [ -n "${REPO_INCLUDES[$REPO]:-}" ]; then
+            REPOMIX_GIT_ARGS=()
+            REPOMIX_GIT_LITE_ARGS=()
+            if [ "$IS_TARGETED" -eq 1 ]; then
               REPOMIX_FILTER_ARGS+=(--include "${REPO_INCLUDES[$REPO]}")
+              rm -rf "$REPO_DIR/.git"
+            else
+              REPOMIX_GIT_ARGS+=(--include-logs --include-logs-count 50)
+              REPOMIX_GIT_LITE_ARGS+=(--include-logs --include-logs-count 15)
             fi
             if [ -n "${REPO_IGNORES[$REPO]:-}" ]; then
               REPOMIX_FILTER_ARGS+=(--ignore "${REPO_IGNORES[$REPO]}")
             fi
 
-            # 6. Passe 1 Repomix (complète)
+            # 6. Passe 1 Repomix (complète ou workflows)
             MODE="Complet"
-            [ -n "${REPO_INCLUDES[$REPO]:-}" ] && MODE="Workflows"
+            [ "$IS_TARGETED" -eq 1 ] && MODE="Workflows"
             repomix "$REPO_DIR" \
               --style xml \
               --output "$OUT_FILE" \
               --output-show-line-numbers \
-              --include-logs \
-              --include-logs-count 50 \
               --token-count-tree 2000 \
               --no-security-check \
+              ${REPOMIX_GIT_ARGS[@]+"${REPOMIX_GIT_ARGS[@]}"} \
               ${REPOMIX_FILTER_ARGS[@]+"${REPOMIX_FILTER_ARGS[@]}"} | tee "$REPOMIX_LOG"
 
             IFS=':' read -r TOKEN_COUNT TOKEN_SRC <<< "$(extract_tokens "$REPOMIX_LOG" "$OUT_FILE")"
@@ -314,11 +326,10 @@ jobs:
                 --style xml \
                 --output "$OUT_FILE" \
                 --output-show-line-numbers \
-                --include-logs \
-                --include-logs-count 15 \
                 --remove-empty-lines \
                 --token-count-tree 2000 \
                 --no-security-check \
+                ${REPOMIX_GIT_LITE_ARGS[@]+"${REPOMIX_GIT_LITE_ARGS[@]}"} \
                 ${REPOMIX_FILTER_ARGS[@]+"${REPOMIX_FILTER_ARGS[@]}"} | tee "$REPOMIX_LOG"
 
               IFS=':' read -r TOKEN_COUNT TOKEN_SRC <<< "$(extract_tokens "$REPOMIX_LOG" "$OUT_FILE")"
