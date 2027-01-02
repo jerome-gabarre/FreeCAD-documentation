@@ -2,11 +2,17 @@ name: Sync Repomix to Google Drive
 
 on:
   schedule:
-    - cron: '30 5 * * *'
+    - cron: '40 5 * * *'
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '.github/**'
   workflow_dispatch:
     inputs:
       target_repo:
-        description: 'Dépôt spécifique (ex: k3s-nixos-cluster) ou "all"'
+        description: 'Dépôt spécifique (ex: k3s-nixos-cluster, FreeCAD-documentation) ou "all"'
         required: false
         default: 'all'
   repository_dispatch:
@@ -19,7 +25,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: repomix-gdrive-sync-${{ github.event.client_payload.repo || inputs.target_repo || 'all' }}
+  group: repomix-gdrive-sync-${{ github.event_name == 'push' && github.event.repository.name || github.event.client_payload.repo || inputs.target_repo || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -114,7 +120,11 @@ jobs:
             fi
           }
 
-          TARGET="${{ github.event.client_payload.repo || inputs.target_repo || 'all' }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TARGET="${{ github.event.repository.name }}"
+          else
+            TARGET="${{ github.event.client_payload.repo || inputs.target_repo || 'all' }}"
+          fi
           BUDGET_BREACH=0
 
           declare -A REPO_IGNORES=(
@@ -122,8 +132,12 @@ jobs:
             ["k3s-nixos-cluster"]="k8s/system/flux-system/gotk-components.yaml,**/secret-sops.yaml,secrets.yaml,flake.lock"
             ["Google-Drive-Admin"]="Tutorials/**"
             ["android-nix-factory"]="flake.lock"
-            # Décommenter pour inclure le dépôt Hub lui-même (adapter les exclusions si nécessaire) :
-            # ["FreeCAD-documentation"]="docs/**"
+            ["FreeCAD-documentation"]=""
+          )
+
+          # Dépôts à extraction ciblée (sparse-checkout + --include)
+          declare -A REPO_INCLUDES=(
+            ["FreeCAD-documentation"]=".github/**,_github_context/**"
           )
 
           if [ "$TARGET" != "all" ] && [ -z "${REPO_IGNORES[$TARGET]+x}" ]; then
@@ -149,14 +163,26 @@ jobs:
             OUT_FILE="$OUT_DIR/repomix-output-${OWNER}-${REPO}.xml"
             REPOMIX_LOG="$WORK_DIR/${REPO}-repomix.log"
 
-            # 1. Clone avec historique récent, branches, tags et sous-modules
-            git clone \
-              --depth 100 \
-              --no-single-branch \
-              --tags \
-              --recurse-submodules \
-              "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.git" \
-              "$REPO_DIR"
+            # 1. Clone complet (historique 100 commits) ou sparse-checkout strict sur .github/
+            if [ -n "${REPO_INCLUDES[$REPO]:-}" ]; then
+              git clone \
+                --depth 100 \
+                --no-single-branch \
+                --tags \
+                --filter=blob:none \
+                --sparse \
+                "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.git" \
+                "$REPO_DIR"
+              git -C "$REPO_DIR" sparse-checkout set --no-cone '/.github/**'
+            else
+              git clone \
+                --depth 100 \
+                --no-single-branch \
+                --tags \
+                --recurse-submodules \
+                "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.git" \
+                "$REPO_DIR"
+            fi
 
             mkdir -p "$META_DIR"
 
@@ -203,10 +229,12 @@ jobs:
               --json tagName,name,isDraft,isLatest,isPrerelease,publishedAt \
               > "$META_DIR/releases.json" || echo '[]' > "$META_DIR/releases.json"
 
-            # 4. Wiki GitHub (optionnel)
-            git clone --depth 1 \
-              "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.wiki.git" \
-              "$META_DIR/wiki" 2>/dev/null && rm -rf "$META_DIR/wiki/.git" || true
+            # 4. Wiki GitHub (optionnel, ignoré pour les dépôts à extraction ciblée)
+            if [ -z "${REPO_INCLUDES[$REPO]:-}" ]; then
+              git clone --depth 1 \
+                "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.wiki.git" \
+                "$META_DIR/wiki" 2>/dev/null && rm -rf "$META_DIR/wiki/.git" || true
+            fi
 
             # 5. Extraction tronquée et sécurisée uniquement pour les workflows actuellement en échec
             FAILED_LOG_FILE="$META_DIR/actions-failed-logs.txt"
@@ -242,8 +270,18 @@ jobs:
               done
             fi
 
+            # Préparation des filtres Repomix (--include / --ignore)
+            REPOMIX_FILTER_ARGS=()
+            if [ -n "${REPO_INCLUDES[$REPO]:-}" ]; then
+              REPOMIX_FILTER_ARGS+=(--include "${REPO_INCLUDES[$REPO]}")
+            fi
+            if [ -n "${REPO_IGNORES[$REPO]:-}" ]; then
+              REPOMIX_FILTER_ARGS+=(--ignore "${REPO_IGNORES[$REPO]}")
+            fi
+
             # 6. Passe 1 Repomix (complète)
             MODE="Complet"
+            [ -n "${REPO_INCLUDES[$REPO]:-}" ] && MODE="Workflows"
             repomix "$REPO_DIR" \
               --style xml \
               --output "$OUT_FILE" \
@@ -252,7 +290,7 @@ jobs:
               --include-logs-count 50 \
               --token-count-tree 2000 \
               --no-security-check \
-              --ignore "${REPO_IGNORES[$REPO]}" | tee "$REPOMIX_LOG"
+              ${REPOMIX_FILTER_ARGS[@]+"${REPOMIX_FILTER_ARGS[@]}"} | tee "$REPOMIX_LOG"
 
             IFS=':' read -r TOKEN_COUNT TOKEN_SRC <<< "$(extract_tokens "$REPOMIX_LOG" "$OUT_FILE")"
 
@@ -261,14 +299,12 @@ jobs:
               echo "::warning title=Budget tokens dépassé ($REPO)::Passe 1 = ${TOKEN_COUNT} tokens (> ${MAX_TOKENS}). Passage en mode allégé."
               MODE="Allégé"
 
-              # Retrait des corps d'issues et PRs (conservation des titres/statuts/labels)
               for JFILE in "$META_DIR/issues.json" "$META_DIR/pull-requests.json"; do
                 if [ -s "$JFILE" ]; then
                   jq -c 'map(del(.body))' "$JFILE" > "${JFILE}.tmp" && mv "${JFILE}.tmp" "$JFILE"
                 fi
               done
 
-              # Réduction supplémentaire des logs d'échec
               if [ -s "$FAILED_LOG_FILE" ]; then
                 tail -n "$((FAILED_LOG_LITE_LINES * FAILED_RUNS_LIMIT))" "$FAILED_LOG_FILE" > "${FAILED_LOG_FILE}.tmp"
                 mv "${FAILED_LOG_FILE}.tmp" "$FAILED_LOG_FILE"
@@ -283,7 +319,7 @@ jobs:
                 --remove-empty-lines \
                 --token-count-tree 2000 \
                 --no-security-check \
-                --ignore "${REPO_IGNORES[$REPO]}" | tee "$REPOMIX_LOG"
+                ${REPOMIX_FILTER_ARGS[@]+"${REPOMIX_FILTER_ARGS[@]}"} | tee "$REPOMIX_LOG"
 
               IFS=':' read -r TOKEN_COUNT TOKEN_SRC <<< "$(extract_tokens "$REPOMIX_LOG" "$OUT_FILE")"
             fi
